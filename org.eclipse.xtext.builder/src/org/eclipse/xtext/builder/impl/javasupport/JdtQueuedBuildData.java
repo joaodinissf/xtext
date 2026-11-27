@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2013, 2020 itemis AG (http://www.itemis.eu) and others.
+ * Copyright (c) 2013, 2026 itemis AG (http://www.itemis.eu) and others.
  * This program and the accompanying materials are made available under the
  * terms of the Eclipse Public License 2.0 which is available at
  * http://www.eclipse.org/legal/epl-2.0.
@@ -10,9 +10,7 @@ package org.eclipse.xtext.builder.impl.javasupport;
 
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.HashMap;
 import java.util.Iterator;
-import java.util.Map;
 import java.util.Set;
 
 import org.eclipse.core.resources.IProject;
@@ -31,23 +29,18 @@ import com.google.inject.Singleton;
 @Singleton
 public class JdtQueuedBuildData implements IQueuedBuildDataContribution {
 
-	private Map<String, JavaBuilderState> javaBuildState;
-
-	private Map<String, JavaBuilderState> javaBuildStateCopy;
-
 	private Collection<UnconfirmedStructuralChangesDelta> unconfirmedDeltas;
 
 	private Collection<UnconfirmedStructuralChangesDelta> unconfirmedDeltasCopy;
 
 	@Override
 	public void reset() {
-		javaBuildState = new HashMap<>();
 		unconfirmedDeltas = new ArrayList<>();
 	}
 
 	@Override
 	public void reset(IProject project) {
-		javaBuildState.remove(project.getName());
+		// no state of the Java builder is cached per project, each queued delta records it itself
 	}
 
 	/**
@@ -62,12 +55,9 @@ public class JdtQueuedBuildData implements IQueuedBuildDataContribution {
 		if (delta instanceof UnconfirmedStructuralChangesDelta) {
 			UnconfirmedStructuralChangesDelta ucDelta = (UnconfirmedStructuralChangesDelta) delta;
 			IProject project = ucDelta.getProject();
-			JavaBuilderState state = javaBuildState.get(project.getName());
-			if (state == null) {
-				state = JavaBuilderState.getLastBuiltState(project);
-				javaBuildState.put(project.getName(), state);
-			}
+			JavaBuilderState state = JavaBuilderState.getLastBuiltState(project);
 			ucDelta.setBuildNumber(state.getBuildNumber().intValue());
+			ucDelta.setLastStructuralBuildTime(state.getLastStructuralBuildTime().longValue());
 			unconfirmedDeltas.add(ucDelta);
 			return true;
 		}
@@ -76,22 +66,20 @@ public class JdtQueuedBuildData implements IQueuedBuildDataContribution {
 
 	@Override
 	public boolean needsRebuild(IProject project, Collection<IResourceDescription.Delta> deltas) {
-		JavaBuilderState oldState = javaBuildState.get(project.getName());
 		JavaBuilderState newState = JavaBuilderState.getLastBuiltState(project);
+		long lastStructuralBuildTime = newState.getLastStructuralBuildTime().longValue();
 
-		final Procedure1<UnconfirmedStructuralChangesDelta> processor;
-		if (oldState == null || oldState.getLastStructuralBuildTime() != newState.getLastStructuralBuildTime()) {
-			// If the JDT compiler ran in the meantime, we can start confirming deltas or discarding them
-			processor = (delta) -> {
+		Procedure1<UnconfirmedStructuralChangesDelta> processor = (delta) -> {
+			// The structurally changed types of the Java builder state are kept until the next structural build.
+			// They only tell something about this delta if that build happened after the delta was queued.
+			if (delta.getLastStructuralBuildTime() != lastStructuralBuildTime) {
 				Set<QualifiedName> structurallyChangedTypes = newState.getStructurallyChangedTypes();
 				if (namesIntersect(delta.getNew(), structurallyChangedTypes) //
 						|| namesIntersect(delta.getOld(), structurallyChangedTypes)) {
 					deltas.add(delta);
 				}
-			};
-		} else {
-			processor = null;
-		}
+			}
+		};
 
 		return doNeedRebuild(newState, processor);
 	}
@@ -99,6 +87,7 @@ public class JdtQueuedBuildData implements IQueuedBuildDataContribution {
 	protected boolean doNeedRebuild(JavaBuilderState javaBuilderState, Procedure1<? super UnconfirmedStructuralChangesDelta> processor) {
 		Iterator<UnconfirmedStructuralChangesDelta> ucDeltas = unconfirmedDeltas.iterator();
 		int buildNumber = javaBuilderState.getBuildNumber().intValue();
+		long lastStructuralBuildTime = javaBuilderState.getLastStructuralBuildTime().longValue();
 		IProject project = javaBuilderState.getProject();
 		boolean result = false;
 
@@ -108,11 +97,16 @@ public class JdtQueuedBuildData implements IQueuedBuildDataContribution {
 		 * 
 		 * All unconfirmed deltas are being processed and the ones belonging to the current project are being selected.
 		 * 
-		 * If these are deltas and *no* newer JDT build number is available, a rebuild is necessary for the current
-		 * project to confirm the deltas.
+		 * If there are deltas and the JDT build state is still the one from the time they were queued, a rebuild is necessary
+		 * for the current project to confirm the deltas.
 		 * 
-		 * If a new JDT build number is available, the deltas can be confirmed or discarded, effectively emptying the unconfirmed
-		 * delta queue for the current project.
+		 * If the JDT build state has changed, the deltas can be confirmed or discarded, effectively emptying the unconfirmed
+		 * delta queue for the current project. A full build of the Java builder starts counting from zero again, so the
+		 * build number alone does not tell: two full builds in a row both have the number zero, but a new structural build
+		 * time.
+		 * 
+		 * A JDT build state that is gone, after a clean or a failed build of the Java builder, counts as changed, too. The
+		 * full build that follows does not report which types changed, so there is nothing left to confirm.
 		 * 
 		 * Assuming we have a build configuration for the current project of the shape:
 		 * 1. XtextBuilder
@@ -132,7 +126,7 @@ public class JdtQueuedBuildData implements IQueuedBuildDataContribution {
 		while (ucDeltas.hasNext()) {
 			UnconfirmedStructuralChangesDelta ucDelta = ucDeltas.next();
 			if (ucDelta.getProject().equals(project)) {
-				if (ucDelta.getBuildNumber() < buildNumber) {
+				if (ucDelta.getBuildNumber() != buildNumber || ucDelta.getLastStructuralBuildTime() != lastStructuralBuildTime) {
 					ucDeltas.remove();
 					if (processor != null) {
 						processor.apply(ucDelta);
@@ -159,20 +153,16 @@ public class JdtQueuedBuildData implements IQueuedBuildDataContribution {
 
 	@Override
 	public void createCheckpoint() {
-		javaBuildStateCopy = new HashMap<>(javaBuildState);
 		unconfirmedDeltasCopy = new ArrayList<>(unconfirmedDeltas);
 	}
 
 	@Override
 	public void discardCheckpoint() {
-		javaBuildStateCopy = null;
 		unconfirmedDeltasCopy = null;
 	}
 
 	@Override
 	public void rollback() {
-		javaBuildState.clear();
-		javaBuildState.putAll(javaBuildStateCopy);
 		unconfirmedDeltas.clear();
 		unconfirmedDeltas.addAll(unconfirmedDeltasCopy);
 	}

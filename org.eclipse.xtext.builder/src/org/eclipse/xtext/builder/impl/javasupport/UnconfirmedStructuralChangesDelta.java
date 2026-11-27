@@ -1,5 +1,5 @@
 /**
- * Copyright (c) 2013, 2022 itemis AG (http://www.itemis.eu) and others.
+ * Copyright (c) 2013, 2026 itemis AG (http://www.itemis.eu) and others.
  * This program and the accompanying materials are made available under the
  * terms of the Eclipse Public License 2.0 which is available at
  * http://www.eclipse.org/legal/epl-2.0.
@@ -28,6 +28,8 @@ import org.eclipse.xtext.resource.impl.ChangedResourceDescriptionDelta;
 public class UnconfirmedStructuralChangesDelta extends ChangedResourceDescriptionDelta {
 	private int buildNumber = -1;
 
+	private long lastStructuralBuildTime = -1;
+
 	private final IType type;
 
 	public UnconfirmedStructuralChangesDelta(IType type, IResourceDescription oldDesc, IResourceDescription newDesc) {
@@ -44,6 +46,22 @@ public class UnconfirmedStructuralChangesDelta extends ChangedResourceDescriptio
 
 	public int setBuildNumber(int buildNumber) {
 		return this.buildNumber = buildNumber;
+	}
+
+	/**
+	 * The time of the last structural build of the Java builder when this delta was queued.
+	 * 
+	 * @since 2.46
+	 */
+	public long getLastStructuralBuildTime() {
+		return this.lastStructuralBuildTime;
+	}
+
+	/**
+	 * @since 2.46
+	 */
+	public void setLastStructuralBuildTime(long lastStructuralBuildTime) {
+		this.lastStructuralBuildTime = lastStructuralBuildTime;
 	}
 
 	public IProject getProject() {
