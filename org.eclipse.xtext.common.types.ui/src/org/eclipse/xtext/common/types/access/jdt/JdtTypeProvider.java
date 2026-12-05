@@ -1,5 +1,5 @@
 /*******************************************************************************
- * Copyright (c) 2009, 2017 itemis AG (http://www.itemis.eu) and others.
+ * Copyright (c) 2009, 2026 itemis AG (http://www.itemis.eu) and others.
  * This program and the accompanying materials are made available under the
  * terms of the Eclipse Public License 2.0 which is available at
  * http://www.eclipse.org/legal/epl-2.0.
@@ -12,6 +12,9 @@ import java.io.IOException;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.eclipse.core.resources.IFile;
 import org.eclipse.core.resources.IFolder;
@@ -82,6 +85,8 @@ public class JdtTypeProvider extends AbstractJvmTypeProvider implements IJdtType
 
 	private static final boolean SKIP_SECONDARY_TYPES = Boolean.getBoolean("xtext.skipSecondaryTypes");
 	
+	private static final boolean CACHE_MISSES = Boolean.parseBoolean(System.getProperty("xtext.typeProvider.cacheMisses", "true"));
+	
 	private final IJavaProject javaProject;
 
 	private final TypeURIHelper typeUriHelper;
@@ -89,6 +94,13 @@ public class JdtTypeProvider extends AbstractJvmTypeProvider implements IJdtType
 	private final JdtBasedTypeFactory typeFactory;
 
 	private final WorkingCopyOwner workingCopyOwner;
+	
+	/**
+	 * The names of the top-level types that the Java project does not contain. See {@link #isMissCacheActive()}.
+	 */
+	private final Set<String> knownMisses = ConcurrentHashMap.newKeySet();
+	
+	private final AtomicInteger incompleteSecondaryTypeSearches = new AtomicInteger();
 	
 	public JdtTypeProvider(IJavaProject javaProject, ResourceSet resourceSet) {
 		this(javaProject, resourceSet, null);
@@ -307,6 +319,11 @@ public class JdtTypeProvider extends AbstractJvmTypeProvider implements IJdtType
 	}
 
 	private IType findObjectTypeInJavaProject(String topLevelType) throws JavaModelException {
+		boolean cacheMisses = isMissCacheActive();
+		if (cacheMisses && knownMisses.contains(topLevelType)) {
+			return null;
+		}
+		int incompleteSearches = incompleteSecondaryTypeSearches.get();
 		int lastDot = topLevelType.lastIndexOf('.');
 		String packageName = null;
 		String typeName = topLevelType;
@@ -328,10 +345,42 @@ public class JdtTypeProvider extends AbstractJvmTypeProvider implements IJdtType
 			// no luck, try again - this time look for secondary types
 			type = findSecondaryType(Strings.emptyIfNull(packageName), typeName);
 		}
-		if (type != null && !canLink(type)) {
+		if (type == null) {
+			// a search that was canceled or that failed is not an answer
+			if (cacheMisses && incompleteSearches == incompleteSecondaryTypeSearches.get()) {
+				knownMisses.add(topLevelType);
+			}
+			return null;
+		}
+		if (!canLink(type)) {
 			return null;
 		}
 		return type;
+	}
+
+	/**
+	 * Whether this provider remembers the top-level types that the Java project does not contain, so that a
+	 * repeated lookup of such a type skips the search for a primary and for a secondary type.
+	 * 
+	 * It does so in a resource set of the builder, which lives for one build of one project, and outside of the
+	 * indexing phase. A type that is added to the Java project during that build is found by the next build. Other
+	 * resource sets, like the ones of editors, live longer and see working copies change, so they never remember
+	 * misses.
+	 * 
+	 * The system property {@code xtext.typeProvider.cacheMisses=false} disables this.
+	 * 
+	 * @since 2.46
+	 */
+	protected boolean isMissCacheActive() {
+		if (!CACHE_MISSES) {
+			return false;
+		}
+		ResourceSet resourceSet = getResourceSet();
+		if (resourceSet == null || !ResourceSetContext.get(resourceSet).isBuilder()) {
+			return false;
+		}
+		IndexedJvmTypeAccess indexedJvmTypeAccess = getIndexedJvmTypeAccess();
+		return indexedJvmTypeAccess == null || !indexedJvmTypeAccess.isIndexingPhase(resourceSet);
 	}
 
 	/**
@@ -439,8 +488,9 @@ public class JdtTypeProvider extends AbstractJvmTypeProvider implements IJdtType
 			}
 		};
 
+		boolean complete;
 		try {
-			indexManager.performConcurrentJob(
+			complete = indexManager.performConcurrentJob(
 				new PatternSearchJob(
 					pattern,
 					BasicSearchEngine.getDefaultSearchParticipant(), // Java search only
@@ -449,9 +499,13 @@ public class JdtTypeProvider extends AbstractJvmTypeProvider implements IJdtType
 				IJavaSearchConstants.WAIT_UNTIL_READY_TO_SEARCH,
 				null);
 		} catch (OperationCanceledException oce) {
-			// do nothing
+			complete = false;
 		}
-		return result.get();
+		IType type = result.get();
+		if (type == null && !complete) {
+			incompleteSecondaryTypeSearches.incrementAndGet();
+		}
+		return type;
 	}
 
 	/**
